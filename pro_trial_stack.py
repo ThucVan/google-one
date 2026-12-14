@@ -225,8 +225,11 @@ def run(serial: str, account: str, *, launch: bool = False,
             selected = [item for item in trials if item["product"] in approved]
             launch_started = True
             result = bridge.launch(build_launch_message(selected)) or {}
-            if result.get("code") not in (0, "0"):
-                print("[X] Google Play did not open the checkout. No checkout was opened.")
+            raw_code = result.get("code")
+            if type(raw_code) not in (int, str) or raw_code not in (0, "0"):
+                code_text = (str(raw_code) if type(raw_code) in (int, str)
+                             and re.fullmatch(r"-?[0-9]{1,6}", str(raw_code)) else "unknown")
+                print(f"[X] Google Play did not open the checkout (code={code_text}). No checkout was opened.")
                 return 1
             print(LAUNCHED_MARKER)
             print(f"Checkout opened on Android with {len(selected)} stacked offers.")
@@ -241,6 +244,11 @@ def run(serial: str, account: str, *, launch: bool = False,
 
 
 def main(argv: list[str] | None = None) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     parser = argparse.ArgumentParser(description="Pro trial stacking (dashboard-integrated)")
     parser.add_argument("--serial", required=True, help="ADB serial selected in the dashboard")
     parser.add_argument("--account", required=True, help="Google Play account selected in the dashboard")

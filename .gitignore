@@ -76,3 +76,6 @@ test-results/
 
 # Personal screenshots and image captures
 *.png
+
+# Agents config
+.agents/

@@ -191,6 +191,7 @@ def build_launch_message(stage, offers, old_token=""):
 FRIDA_JS = r'''// Plan A uses Billing 9.1.0 item replacement and manual confirmation.
 var dexLoader = null, ctxRef = null, clientRef = null;
 var pdMap = {}, replacementParamsClass = null, billingReady = false, pending = [];
+var closing = false, timer = null, keepAlive = null;
 var KEEP_EXISTING = 6;
 var CATALOG_ONLY = false;
 function L(value) { Java.classFactory.loader = value; }
@@ -422,8 +423,30 @@ function commandHandler(message) {
 }
 recv("command", commandHandler);
 
+function closeBilling() {
+  closing = true;
+  billingReady = false;
+  pending = [];
+  if (timer !== null) { clearInterval(timer); timer = null; }
+  if (keepAlive !== null) { clearInterval(keepAlive); keepAlive = null; }
+  var client = clientRef;
+  clientRef = null;
+  if (!client) return;
+  try {
+    Java.performNow(function() {
+      try {
+        L(dexLoader);
+        client.endConnection();
+      } catch (_) {}
+    });
+  } catch (_) {}
+}
+rpc.exports = { dispose: closeBilling };
+
 function boot() {
+  if (closing) return;
   Java.perform(function() {
+    if (closing) return;
     try {
       L(null);
       ctxRef = Java.use("android.app.ActivityThread").currentApplication().getApplicationContext();
@@ -451,6 +474,7 @@ function boot() {
         try { builder.enablePendingPurchases(); } catch (_) {}
       }
       clientRef = builder.build();
+      if (closing) { closeBilling(); return; }
       try {
         replacementParamsClass = Java.use("com.android.billingclient.api.BillingFlowParams$ProductDetailsParams$SubscriptionProductReplacementParams");
       } catch (_) { replacementParamsClass = null; }
@@ -458,6 +482,7 @@ function boot() {
       var stateListener = Java.registerClass({
         name: "pa.S" + Date.now(), implements: [StateListener], methods: {
           onBillingSetupFinished: function(result) {
+            if (closing) { closeBilling(); return; }
             var code = result.getResponseCode();
             if (code !== 0) {
               S({ev: "error", where: "billingSetup", code: code,
@@ -473,7 +498,10 @@ function boot() {
             for (var i = 0; i < pending.length; i++) handle(pending[i]);
             pending = [];
           },
-          onBillingServiceDisconnected: function() { billingReady = false; S({ev: "disconnected"}); }
+          onBillingServiceDisconnected: function() {
+            billingReady = false;
+            if (!closing) S({ev: "disconnected"});
+          }
         }
       });
       clientRef.startConnection(stateListener.$new());
@@ -482,18 +510,19 @@ function boot() {
 }
 
 var tries = 0;
-var timer = setInterval(function() {
+timer = setInterval(function() {
+  if (closing) { clearInterval(timer); timer = null; return; }
   try {
     L(null);
     var app = Java.use("android.app.ActivityThread").currentApplication();
     tries++;
-    if (app || tries > 10) { clearInterval(timer); boot(); }
+    if (app || tries > 10) { clearInterval(timer); timer = null; boot(); }
   } catch (_) {
     tries++;
-    if (tries > 10) { clearInterval(timer); boot(); }
+    if (tries > 10) { clearInterval(timer); timer = null; boot(); }
   }
 }, 400);
-setInterval(function() {}, 1000);
+keepAlive = setInterval(function() {}, 1000);
 '''
 
 
@@ -695,6 +724,10 @@ class FridaBridge:
         self._adb = None
         self._billing_marker = ""
         self._installer_account_verified = False
+        self._lock = threading.Lock()
+        self._closing = False
+        self._detached_reason = ""
+        self._billing_disconnected = False
 
     def _verify_billing_installer_account(self):
         if self._installer_account_verified or not self.expected_account or not self.expected_device:
@@ -738,6 +771,7 @@ class FridaBridge:
             device.sh("forward", "tcp:%d" % self.frida_port, "tcp:%d" % self.frida_port)
             remote = frida.get_device_manager().add_remote_device("127.0.0.1:%d" % self.frida_port)
             self.session = remote.attach(pid)
+            self._attach_session_listener()
             self._load_script()
             return self
         except Exception:
@@ -790,6 +824,7 @@ class FridaBridge:
             raise StateError("Google One did not start.")
         target = ultra0.get_target_frida_device(pid, self.expected_device)
         self.session = target.attach(pid)
+        self._attach_session_listener()
         try:
             self._load_script()
             self._verify_billing_installer_account()
@@ -812,6 +847,7 @@ class FridaBridge:
         """Query Plan A on an already validated device without changing its Frida service."""
         bridge = cls(billing_module=billing_module)
         bridge.session = target.attach(pid)
+        bridge._attach_session_listener()
         try:
             bridge._load_script(catalog_only=True)
             products = products_for_query(STAGE_INSPECT)
@@ -831,13 +867,66 @@ class FridaBridge:
         finally:
             bridge.__exit__(None, None, None)
 
+    def _attach_session_listener(self):
+        if self.session is not None and callable(getattr(self.session, "on", None)):
+            self.session.on("detached", self._on_detached)
+
+    def _on_detached(self, reason="", _crash=None):
+        text = str(reason or "unknown").strip().lower()
+        safe_reason = text if re.fullmatch(r"[a-z0-9_-]{1,40}", text) else "unknown"
+        with self._lock:
+            self._detached_reason = safe_reason
+            if self._closing:
+                return
+            self.payloads.setdefault(
+                "error",
+                {
+                    "ev": "error",
+                    "where": "frida",
+                    "message": "Google One billing session detached (%s)." % safe_reason,
+                },
+            )
+            for waiter in self.events.values():
+                waiter.set()
+
+    def _session_failure_error(self):
+        if self._detached_reason:
+            return "frida: Google One billing session detached (%s)." % self._detached_reason
+        if self._billing_disconnected:
+            return "billing: Google Play Billing service disconnected."
+        return ""
+
+    def _post_command(self, event, payload):
+        with self._lock:
+            failure = self._session_failure_error()
+            if failure:
+                raise StateError(failure)
+            self.events.setdefault(event, threading.Event()).clear()
+            self.payloads.pop(event, None)
+            self.payloads.pop("error", None)
+        try:
+            self.script.post(payload)
+        except Exception:
+            with self._lock:
+                failure = self._session_failure_error()
+            if failure:
+                raise StateError(failure) from None
+            raise
+
     def __exit__(self, exc_type, exc_value, traceback):
+        with self._lock:
+            self._closing = True
         if self.script:
             try:
                 self.script.unload()
             except Exception:
                 pass
         if self.session:
+            try:
+                if callable(getattr(self.session, "off", None)):
+                    self.session.off("detached", self._on_detached)
+            except Exception:
+                pass
             try:
                 self.session.detach()
             except Exception:
@@ -858,30 +947,52 @@ class FridaBridge:
             return
         if event == "launch_stage":
             print("   [launch] %s" % payload, flush=True)
-        self.payloads[event] = payload
-        if event in self.events:
-            self.events[event].set()
-        if event == "error":
-            for waiter in self.events.values():
-                waiter.set()
+        with self._lock:
+            if event == "ready":
+                self._billing_disconnected = False
+            elif event == "disconnected":
+                self._billing_disconnected = True
+                if not self._closing:
+                    self.payloads.setdefault(
+                        "error",
+                        {
+                            "ev": "error",
+                            "where": "billing",
+                            "message": "Google Play Billing service disconnected.",
+                        },
+                    )
+                    for waiter in self.events.values():
+                        waiter.set()
+            self.payloads[event] = payload
+            if event in self.events:
+                self.events[event].set()
+            if event == "error":
+                for waiter in self.events.values():
+                    waiter.set()
 
     def _wait(self, event):
-        waiter = self.events.setdefault(event, threading.Event())
-        if event not in self.payloads and "error" not in self.payloads:
+        with self._lock:
+            waiter = self.events.setdefault(event, threading.Event())
+            should_wait = event not in self.payloads and "error" not in self.payloads
+            if should_wait:
+                failure = self._session_failure_error()
+                if failure:
+                    where, _, msg = failure.partition(": ")
+                    self.payloads["error"] = {"ev": "error", "where": where, "message": msg}
+                    should_wait = False
+        if should_wait:
             if not waiter.wait(self.timeout):
                 print("EPLUS_ISSUE:plan_a_frida_timeout", flush=True)
                 raise StateError("Timed out waiting for the Frida event: %s" % event)
-        if "error" in self.payloads:
-            error = self.payloads.pop("error")
-            raise StateError("%s: %s" % (error.get("where", "Frida"), error.get("message", error)))
-        return self.payloads.get(event) or {}
+        with self._lock:
+            if "error" in self.payloads:
+                error = self.payloads.pop("error")
+                raise StateError("%s: %s" % (error.get("where", "Frida"), error.get("message", error)))
+            return self.payloads.get(event) or {}
 
     def query(self, products):
         print("   [host] query %s" % products, flush=True)
-        self.events.setdefault("offers", threading.Event()).clear()
-        self.payloads.pop("offers", None)
-        self.payloads.pop("error", None)
-        self.script.post({"type": "command", "action": "query", "products": products})
+        self._post_command("offers", {"type": "command", "action": "query", "products": products})
         response = self._wait("offers")
         self.query_incomplete = response.get("incomplete") is True
         rows = response.get("rows")
@@ -895,10 +1006,7 @@ class FridaBridge:
 
     def launch(self, message):
         print("   [host] launch %s" % message.get("stage"), flush=True)
-        self.events.setdefault("launched", threading.Event()).clear()
-        self.payloads.pop("launched", None)
-        self.payloads.pop("error", None)
-        self.script.post({"type": "command", **message})
+        self._post_command("launched", {"type": "command", **message})
         return self._wait("launched")
 
     def verify(self):
@@ -908,10 +1016,7 @@ class FridaBridge:
 
     def query_purchases(self):
         """Read active subscriptions directly from Google Play Billing."""
-        self.events.setdefault("purchases", threading.Event()).clear()
-        self.payloads.pop("purchases", None)
-        self.payloads.pop("error", None)
-        self.script.post({"type": "command", "action": "verify"})
+        self._post_command("purchases", {"type": "command", "action": "verify"})
         response = self._wait("purchases")
         code = response.get("code")
         if code != 0:

@@ -587,6 +587,79 @@ class OriginalFlowGuardrails(unittest.TestCase):
         self.assertEqual(result["status"], "listed")
         self.assertEqual(result["detected_play_account"], "test@example.com")
 
+    def test_frida_bridge_wakes_immediately_on_detach_with_sanitized_reason(self):
+        import threading
+        import time
+        from multiline_ultra import FridaBridge, StateError
+
+        for raw_reason, expected_reason in (
+            ("process-terminated", "process-terminated"),
+            ("crash user@example.com token=SECRET", "unknown"),
+        ):
+            with self.subTest(raw_reason=raw_reason):
+                bridge = FridaBridge(timeout=30)
+                bridge.script = MagicMock()
+                timer = threading.Timer(0.05, bridge._on_detached, args=(raw_reason, "RAW_CRASH"))
+                timer.start()
+                started = time.monotonic()
+                try:
+                    with self.assertRaises(StateError) as ctx:
+                        bridge._wait("offers")
+                finally:
+                    timer.cancel()
+                self.assertLess(time.monotonic() - started, 5.0)
+                self.assertIn(f"detached ({expected_reason})", str(ctx.exception))
+                self.assertNotIn("user@example.com", str(ctx.exception))
+                self.assertNotIn("SECRET", str(ctx.exception))
+                self.assertNotIn("RAW_CRASH", str(ctx.exception))
+                with self.assertRaisesRegex(StateError, expected_reason):
+                    bridge.query(["g1.30gb"])
+                bridge.script.post.assert_not_called()
+
+    def test_frida_bridge_wakes_immediately_on_billing_disconnect(self):
+        import threading
+        import time
+        from multiline_ultra import FridaBridge, StateError
+
+        bridge = FridaBridge(timeout=30)
+        bridge.script = MagicMock()
+        timer = threading.Timer(
+            0.05, bridge._on_message, args=({"type": "send", "payload": {"ev": "disconnected"}}, None)
+        )
+        timer.start()
+        started = time.monotonic()
+        try:
+            with self.assertRaisesRegex(StateError, "Google Play Billing service disconnected"):
+                bridge._wait("launched")
+        finally:
+            timer.cancel()
+        self.assertLess(time.monotonic() - started, 5.0)
+        with self.assertRaisesRegex(StateError, "Google Play Billing service disconnected"):
+            bridge.launch({"action": "launch", "stage": "stack-trials"})
+        bridge.script.post.assert_not_called()
+
+    def test_frida_bridge_exit_ignores_expected_detach_and_removes_listener(self):
+        from multiline_ultra import FRIDA_JS, FridaBridge
+
+        bridge = FridaBridge(timeout=5)
+        session = MagicMock()
+        script = MagicMock()
+        bridge.session = session
+        bridge.script = script
+        bridge._attach_session_listener()
+        session.on.assert_called_once_with("detached", bridge._on_detached)
+        script.unload.side_effect = lambda: bridge._on_detached("application-requested")
+
+        bridge.__exit__(None, None, None)
+
+        self.assertNotIn("error", bridge.payloads)
+        script.unload.assert_called_once()
+        session.off.assert_called_once_with("detached", bridge._on_detached)
+        session.detach.assert_called_once()
+        self.assertIn("rpc.exports = { dispose: closeBilling };", FRIDA_JS)
+        self.assertIn("client.endConnection();", FRIDA_JS)
+        self.assertIn("Java.performNow(", FRIDA_JS)
+
 
 if __name__ == "__main__":
     unittest.main()

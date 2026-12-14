@@ -203,11 +203,43 @@ class RunTests(unittest.TestCase):
         self.assertEqual([], bridge.launched + empty.launched)
 
     def test_launch_failure_response_is_not_reported_as_launched(self):
-        bridge = FakeBridge(self.ROWS, launch_result={"code": 6})
-        code, text, _ = run_stack(bridge, launch=True,
-                                  approved={"g1.2tb.ai.6months_eft", "g1.play.2tb.ai"})
+        for raw_code, expected in (
+            (6, "code=6"),
+            ("-1", "code=-1"),
+            (False, "code=unknown"),
+            ("token=SECRET", "code=unknown"),
+            (None, "code=unknown"),
+        ):
+            with self.subTest(raw_code=raw_code):
+                bridge = FakeBridge(self.ROWS, launch_result={"code": raw_code, "message": "PRIVATE_MSG"})
+                code, text, _ = run_stack(bridge, launch=True,
+                                          approved={"g1.2tb.ai.6months_eft", "g1.play.2tb.ai"})
+                self.assertEqual(1, code)
+                self.assertNotIn(stack.LAUNCHED_MARKER, text)
+                self.assertIn(expected, text)
+                self.assertNotIn("SECRET", text)
+                self.assertNotIn("PRIVATE_MSG", text)
+
+    def test_bridge_detach_surfaces_safe_detail_and_preserves_unknown_launch_outcome(self):
+        from multiline_ultra import StateError
+
+        class DetachedDuringQuery(FakeBridge):
+            def query(self, products):
+                raise StateError("frida: Google One billing session detached (process-terminated).")
+
+        code, text, _ = run_stack(DetachedDuringQuery([]), launch=True, approved={"g1.play.2tb.ai"})
         self.assertEqual(1, code)
-        self.assertNotIn(stack.LAUNCHED_MARKER, text)
+        self.assertIn(stack.NOT_OPENED_MARKER, text)
+        self.assertIn("process-terminated", text)
+
+        class DetachedDuringLaunch(FakeBridge):
+            def launch(self, message):
+                raise StateError("billing: Google Play Billing service disconnected.")
+
+        code, text, _ = run_stack(DetachedDuringLaunch(self.ROWS), launch=True, approved={"g1.play.2tb.ai"})
+        self.assertEqual(1, code)
+        self.assertNotIn(stack.NOT_OPENED_MARKER, text)
+        self.assertIn("Google Play Billing service disconnected", text)
 
     def test_engine_errors_are_reported_without_raw_exception_text(self):
         class Boom(FakeBridge):
